@@ -84,29 +84,30 @@ if not REFERENTIEL_GEO_DISPONIBLE:
 # navigation, donc visible sur toutes les pages sans dupliquer un sélecteur
 # "sous le titre" de chaque page individuelle.
 #
-# "Native (par source)" reste le défaut -- comportement inchangé tant que
-# personne ne demande explicitement une conversion. Désactivé (options
-# réduites à Native seulement) si taux_change_cad_usd.csv est introuvable,
-# plutôt que d'offrir un choix qui échouerait silencieusement.
+# Pas d'option "Native (par source)" -- retirée sur demande explicite,
+# cohérent avec rang_commercial.py qui a fait le même choix (comparer des
+# valeurs dans des devises différentes n'a jamais de sens ici). USD par
+# défaut. Désactivé (aucun choix, juste un avertissement) si
+# taux_change_cad_usd.csv est introuvable, plutôt que d'offrir un choix qui
+# échouerait silencieusement.
 with st.sidebar:
     with st.container(border=True):
         st.markdown("**Devise d'affichage**")
         if TAUX_CHANGE_DISPONIBLE:
             st.radio(
                 "Devise d'affichage", label_visibility="collapsed",
-                options=["Native (par source)", "CAD", "USD"],
+                options=["USD", "CAD"], index=0,
                 horizontal=True, key="devise_affichage",
                 help="ISQ/CIMT sont nativement en CAD, Census/BACI en USD. "
-                     "'Native' affiche chaque source dans sa devise d'origine (aucune "
-                     "conversion). Choisir CAD ou USD convertit TOUTES les sources "
-                     "vers cette devise, année par année, selon le taux de change "
+                     "Choisir CAD ou USD convertit TOUTES les sources vers "
+                     "cette devise, année par année, selon le taux de change "
                      "annuel moyen de la Banque du Canada.",
             )
         else:
-            st.session_state.setdefault("devise_affichage", "Native (par source)")
+            st.session_state.setdefault("devise_affichage", "USD")
             st.caption(
-                "ℹ️ Taux de change non trouvé (taux_change_cad_usd.csv) — "
-                "conversion de devise indisponible, chaque source s'affiche dans sa devise native."
+                "⚠️ Taux de change non trouvé (taux_change_cad_usd.csv) — "
+                "conversion de devise indisponible."
             )
 
 pages = {

@@ -407,16 +407,13 @@ with st.sidebar:
             st.caption("Au moins un code SH2 ou SH4 requis — pas d'option "
                        "« tous les produits » pour cet outil.")
 
-    with st.container(border=True):
-        st.markdown("**Devise d'affichage**")
-        devise_rc = st.radio(
-            "Devise", options=["USD", "CAD"],
-            index=0, key="rc_devise", label_visibility="collapsed",
-            help="Pas d'option 'Native (par source)' ici -- cet outil compare "
-                 "le Québec à des provinces (CIMT/ISQ, natif CAD) ET à des "
-                 "pays étrangers (Census, natif USD) dans le MÊME classement. "
-                 "Comparer sans harmoniser la devise n'aurait aucun sens.",
-        )
+    # Devise d'affichage -- lue depuis le sélecteur GLOBAL (sidebar, app.py),
+    # pas un container local dupliqué ici. USD/CAD seulement (déjà le cas
+    # côté global aussi) -- cet outil compare le Québec à des provinces
+    # (CIMT/ISQ, natif CAD) ET à des pays étrangers (Census, natif USD)
+    # dans le MÊME classement ; comparer sans harmoniser la devise n'aurait
+    # aucun sens, donc "Native" n'est de toute façon plus une option nulle part.
+    devise_rc = st.session_state.get("devise_affichage", "USD")
 
     lancer = st.button("Extraire", type="primary", width='stretch', key="rc_extraire")
 
