@@ -732,7 +732,7 @@ def ajouter_rang(df: pd.DataFrame) -> pd.DataFrame:
 
 METRIQUES_DISPONIBLES = {
     "variation_annuelle": ("Variation annuelle (%)", ajouter_variation_annuelle),
-    "cagr": ("Taux de croissance composé (CAGR)", ajouter_cagr),
+    "cagr": ("Taux de croissance annuel composé (TCAC)", ajouter_cagr),
     # "part_marche" et "rang" retirées temporairement (juillet 2026) — leur
     # calcul actuel (ajouter_part_marche/ajouter_rang ci-dessus) compare
     # contre le total de la SÉLECTION affichée, pas contre le vrai total de

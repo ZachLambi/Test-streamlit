@@ -25,7 +25,7 @@ NOMS_COLONNES_AFFICHAGE = {
     "destination": "Destination", "type_dest": "Type destination",
     "hs6": "Code HS6", "valeur": "Valeur",
     "variation_pct": "Variation ann. (%)",
-    "cagr_5ans_pct": "CAGR (%)", "n_annees_reel": "Années (CAGR)",
+    "cagr_5ans_pct": "TCAC (%)", "n_annees_reel": "Années (TCAC)",
     "part_marche_pct": "Part de marché (%)", "rang": "Rang",
 }
 

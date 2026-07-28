@@ -121,19 +121,26 @@ def _ajouter_partenaire_census(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def extraire_provincial(annees: list[int], flux: list[str], etats_us: list[str],
-                         codes_sh4: list[str]) -> pd.DataFrame:
+                         codes_sh4: list[str], codes_agregation: list[str] | None = None) -> pd.DataFrame:
     """Ventilation par province canadienne du commerce avec le(s) état(s)
-    américain(s) demandé(s) -- remplace ISED, vient de CIMT."""
+    américain(s) demandé(s) -- remplace ISED, vient de CIMT.
+
+    codes_agregation (optionnel) : si fourni, sert de niveau d'AGRÉGATION à
+    la place de codes_sh4 -- codes_sh4 reste le FILTRE SQL (hs6_prefixes).
+    Permet ex. de filtrer par chapitre SH2 (['25','26']) tout en gardant le
+    détail SH4 (codes_agregation=[] -> repli sur _agreger_sh6_vers_sh4, voir
+    _agreger_vers_codes) -- utilisé pour les stades d'Industrie minière."""
     df = d.extraire(
         sources=["CIMT"], annees=annees, flux=flux,
         partenaires_b=etats_us, hs6_prefixes=codes_sh4,
     )
-    df = _agreger_vers_codes(df, codes_sh4)
+    df = _agreger_vers_codes(df, codes_sh4 if codes_agregation is None else codes_agregation)
     return _ajouter_province_et_partenaire_cimt(df)
 
 
 def substituer_isq(df_provincial: pd.DataFrame, annees: list[int], flux: list[str],
-                    etats_us: list[str], codes_sh4: list[str]) -> pd.DataFrame:
+                    etats_us: list[str], codes_sh4: list[str],
+                    codes_agregation: list[str] | None = None) -> pd.DataFrame:
     """Remplace les lignes Québec (PQC) de df_provincial par les valeurs
     ISQ correspondantes, plus précises -- même principe que la
     substitution ISED->ISQ du script original, mais depuis
@@ -142,7 +149,7 @@ def substituer_isq(df_provincial: pd.DataFrame, annees: list[int], flux: list[st
         sources=["ISQ"], annees=annees, flux=flux,
         partenaires_b=etats_us, hs6_prefixes=codes_sh4,
     )
-    df_isq = _agreger_vers_codes(df_isq, codes_sh4)
+    df_isq = _agreger_vers_codes(df_isq, codes_sh4 if codes_agregation is None else codes_agregation)
     df_isq = _ajouter_province_et_partenaire_cimt(df_isq)
     if df_isq.empty:
         return df_provincial
@@ -152,7 +159,8 @@ def substituer_isq(df_provincial: pd.DataFrame, annees: list[int], flux: list[st
 
 
 def extraire_pays_pour_etat(annees: list[int], flux: list[str], etats_us: list[str],
-                             codes_sh4: list[str]) -> pd.DataFrame:
+                             codes_sh4: list[str],
+                             codes_agregation: list[str] | None = None) -> pd.DataFrame:
     """Ventilation par pays étranger (Canada exclu, déjà couvert par le
     détail provincial CIMT) des fournisseurs/clients du ou des état(s)
     demandé(s) -- remplace l'API Census, vient du parquet Census (SH6
@@ -191,7 +199,7 @@ def extraire_pays_pour_etat(annees: list[int], flux: list[str], etats_us: list[s
     # Filtre agnostique au sens du flux -- Canada peut apparaître en
     # origine (TE) ou destination (TI) côté Census.
     df = df[(df.get("origine") != CODE_CANADA_CENSUS) & (df.get("destination") != CODE_CANADA_CENSUS)]
-    df = _agreger_vers_codes(df, codes_sh4)
+    df = _agreger_vers_codes(df, codes_sh4 if codes_agregation is None else codes_agregation)
     df = _ajouter_partenaire_census(df)
     df["flux"] = df["flux"].map(lambda f: correspondance_census_vers_cimt.get(f, f))
     return df
@@ -428,6 +436,16 @@ CATEGORIES_FIXES: dict[str, list[str]] = {
     "Aérospatial": ["401130", "840710", "8411", "8526", "88", "901420", "940110"],
 }
 
+# Industrie minière -- structure différente des catégories fixes ci-dessus :
+# pas un total agrégé par stade, mais le détail SH4 complet de chaque stade
+# (filtré par chapitre SH2, agrégé au niveau SH4 -- codes_agregation=[] dans
+# extraire_et_classer). Chapitre 77 exclu -- réservé, inutilisé dans le SH.
+STADES_INDUSTRIE_MINIERE: dict[str, list[str]] = {
+    "Extraction brute": ["25", "26"],
+    "Métaux précieux": ["71"],
+    "Métallurgie / transformation": [f"{i:02d}" for i in range(72, 84) if i != 77],
+}
+
 
 def top_produits_isq(annees: list[int], etats: list[str], flux: str, devise_cible: str,
                       top_n: int = 5) -> pd.DataFrame:
@@ -495,7 +513,8 @@ def agreger_geographie(df_provincial: pd.DataFrame, df_pays: pd.DataFrame,
 
 def extraire_et_classer(annees: list[int], flux_val: str, etats: list[str],
                          codes: list[str], devise_cible: str,
-                         nom_groupe_etats: str | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+                         nom_groupe_etats: str | None = None,
+                         codes_agregation: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Pipeline complet réutilisable : extraction (CIMT+ISQ+Census) pour UN
     SEUL flux, classement calculé sur une base TOUJOURS harmonisée en USD
     (peu importe devise_cible), puis conversion vers la devise d'affichage
@@ -511,12 +530,17 @@ def extraire_et_classer(annees: list[int], flux_val: str, etats: list[str],
     exactement le même principe que les catégories fixes de produits
     (fusion d'abord, classement standard appliqué après sur le résultat).
 
+    codes_agregation (optionnel) : niveau d'agrégation des produits, si
+    différent de `codes` (le filtre SQL) -- voir extraire_provincial. Utilisé
+    pour Industrie minière : filtrer par chapitre SH2 (ex. ['25','26'])
+    tout en gardant le détail SH4 (codes_agregation=[]).
+
     Retourne (df_resultat, df_pays) -- df_resultat porte les colonnes de
     rang ET 'valeur_usd' (harmonisée, pour un tri de candidats toujours
     valide en aval, voir _candidats_par_groupe)."""
-    df_provincial = extraire_provincial(annees, [flux_val], etats, codes)
-    df_provincial = substituer_isq(df_provincial, annees, [flux_val], etats, codes)
-    df_pays = extraire_pays_pour_etat(annees, [flux_val], etats, codes)
+    df_provincial = extraire_provincial(annees, [flux_val], etats, codes, codes_agregation)
+    df_provincial = substituer_isq(df_provincial, annees, [flux_val], etats, codes, codes_agregation)
+    df_pays = extraire_pays_pour_etat(annees, [flux_val], etats, codes, codes_agregation)
 
     if nom_groupe_etats and len(etats) > 1:
         df_provincial, df_pays = agreger_geographie(df_provincial, df_pays, nom_groupe_etats, flux_val)

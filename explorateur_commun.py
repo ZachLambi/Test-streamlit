@@ -369,7 +369,7 @@ def afficher_onglet_directionnel(source: str) -> None:
             cagr_n_annees = 5
             if "cagr" in metriques_cochees:
                 cagr_n_annees = st.number_input(
-                    "CAGR sur combien d'années", min_value=2, max_value=15, value=5,
+                    "TCAC sur combien d'années", min_value=2, max_value=15, value=5,
                     key=f"cagr_n_{source}",
                 )
 
@@ -487,7 +487,7 @@ def afficher_onglet_symetrique(source: str) -> None:
             cagr_n_annees = 5
             if "cagr" in metriques_cochees:
                 cagr_n_annees = st.number_input(
-                    "CAGR sur combien d'années", min_value=2, max_value=15, value=5,
+                    "TCAC sur combien d'années", min_value=2, max_value=15, value=5,
                     key=f"cagr_n_{source}",
                 )
 
