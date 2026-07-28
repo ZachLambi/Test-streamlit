@@ -510,13 +510,18 @@ if lancer:
                         [df_detail_cat, df_total_cat], ignore_index=True
                     )
 
-            # Industrie minière -- structure différente : pas de total
-            # agrégé par stade, juste le détail SH4 complet (filtré par
-            # chapitre SH2 via codes_agregation=[], voir docstring de
-            # extraire_et_classer).
+            # Industrie minière -- détail SH4 complet par stade (filtré par
+            # chapitre SH2 via codes_agregation=[]), PLUS un total par stade
+            # et un total global -- même mécanisme que les autres catégories
+            # fixes (agreger_categorie), réutilisé sur les données déjà
+            # extraites pour le détail (pas de nouvelle extraction).
             industrie_miniere_resultat: dict[str, dict[str, pd.DataFrame]] = {}
+            industrie_miniere_totaux_stade: dict[str, dict[str, pd.DataFrame]] = {}
+            morceaux_mines_dfp = {"DE": [], "TI": []}
+            morceaux_mines_dfy = {"DE": [], "TI": []}
             for nom_stade, prefixes_stade in STADES_INDUSTRIE_MINIERE.items():
                 industrie_miniere_resultat[nom_stade] = {}
+                industrie_miniere_totaux_stade[nom_stade] = {}
                 for flux_val in ("DE", "TI"):
                     dfp_stade, dfy_stade = extraire_et_classer(
                         annees_selectionnees, flux_val, etats_selectionnes, prefixes_stade,
@@ -526,12 +531,38 @@ if lancer:
                         dfp_stade, dfy_stade, noms_geo
                     )
 
+                    dfp_agg_stade, dfy_agg_stade = agreger_categorie(
+                        dfp_stade, dfy_stade, f"Total {nom_stade}"
+                    )
+                    df_res_agg_stade = calculer_rangs(dfp_agg_stade, dfy_agg_stade)
+                    industrie_miniere_totaux_stade[nom_stade][flux_val] = construire_detail_produit(
+                        df_res_agg_stade, dfy_agg_stade, noms_geo
+                    )
+
+                    morceaux_mines_dfp[flux_val].append(dfp_stade)
+                    if not dfy_stade.empty:
+                        morceaux_mines_dfy[flux_val].append(dfy_stade)
+
+            industrie_miniere_total: dict[str, pd.DataFrame] = {}
+            for flux_val in ("DE", "TI"):
+                dfp_mines = (pd.concat(morceaux_mines_dfp[flux_val], ignore_index=True)
+                             if morceaux_mines_dfp[flux_val] else pd.DataFrame())
+                dfy_mines = (pd.concat(morceaux_mines_dfy[flux_val], ignore_index=True)
+                             if morceaux_mines_dfy[flux_val] else pd.DataFrame())
+                dfp_agg_tot, dfy_agg_tot = agreger_categorie(dfp_mines, dfy_mines, "Total industrie minière")
+                df_res_agg_tot = calculer_rangs(dfp_agg_tot, dfy_agg_tot)
+                industrie_miniere_total[flux_val] = construire_detail_produit(
+                    df_res_agg_tot, dfy_agg_tot, noms_geo
+                )
+
             statut.update(label="Extraction terminée", state="complete")
 
         st.session_state[cle_session] = df_resultat
         st.session_state["rc_df_detail"] = df_detail
         st.session_state["rc_df_top10"] = df_top10
         st.session_state["rc_industrie_miniere"] = industrie_miniere_resultat
+        st.session_state["rc_industrie_miniere_totaux_stade"] = industrie_miniere_totaux_stade
+        st.session_state["rc_industrie_miniere_total"] = industrie_miniere_total
         st.session_state["rc_top5"] = top5
         st.session_state["rc_classement_total"] = classement_total
         st.session_state["rc_categories"] = categories_resultat
@@ -550,6 +581,8 @@ top5 = st.session_state.get("rc_top5", {})
 classement_total = st.session_state.get("rc_classement_total", {})
 categories_resultat = st.session_state.get("rc_categories", {})
 industrie_miniere_resultat = st.session_state.get("rc_industrie_miniere", {})
+industrie_miniere_totaux_stade = st.session_state.get("rc_industrie_miniere_totaux_stade", {})
+industrie_miniere_total = st.session_state.get("rc_industrie_miniere_total", {})
 etat_ve = st.session_state.get("rc_etat_ve")
 nom_groupe_etats_actif = st.session_state.get("rc_nom_groupe_etats")
 devise_resultat = st.session_state.get("rc_devise_resultat", "USD")
@@ -559,7 +592,9 @@ def _afficher_vue_ensemble(top5: dict, classement_total: dict, categories_result
                             etat_ve: str, unite: str, noms_geo: dict,
                             nom_groupe_etats_actif: str | None = None,
                             noms_produits: dict | None = None,
-                            industrie_miniere_resultat: dict | None = None) -> None:
+                            industrie_miniere_resultat: dict | None = None,
+                            industrie_miniere_totaux_stade: dict | None = None,
+                            industrie_miniere_total: dict | None = None) -> None:
     """Vue d'ensemble -- indépendante de la sélection Top25/personnalisée en
     cours, toujours 'tous produits' (ISQ). Supporte les groupes d'états
     (nom_groupe_etats_actif) : top5/classement/catégories portent alors sur
@@ -571,6 +606,8 @@ def _afficher_vue_ensemble(top5: dict, classement_total: dict, categories_result
     sous-onglets."""
     noms_produits = noms_produits or {}
     industrie_miniere_resultat = industrie_miniere_resultat or {}
+    industrie_miniere_totaux_stade = industrie_miniere_totaux_stade or {}
+    industrie_miniere_total = industrie_miniere_total or {}
     if not top5 or not classement_total:
         st.info("Configure tes filtres dans la barre latérale, puis clique **Extraire**.")
         return
@@ -628,33 +665,47 @@ def _afficher_vue_ensemble(top5: dict, classement_total: dict, categories_result
     onglet_fourn_cat, onglet_client_cat = st.tabs(["🚚 Fournisseur", "🛒 Client"])
     for onglet_cat, flux_val in [(onglet_fourn_cat, "DE"), (onglet_client_cat, "TI")]:
         with onglet_cat:
-            # Industrie minière -- premier bloc, structure différente des
-            # catégories fixes ci-dessous : 3 sous-expanders (un par stade
-            # de transformation), détail SH4 complet, PAS de ligne "Total"
-            # agrégée (contrairement à Foresterie/Automobile/Aérospatial).
+            # Industrie minière -- premier bloc. Total global visible
+            # directement (comme les autres catégories fixes), puis 3
+            # sous-expanders (un par stade), chacun avec SON total en
+            # première ligne suivi du détail SH4 complet.
             with st.container(key=f"rc_ve_mines_{flux_val}", border=True):
                 st.markdown("**Industrie minière**")
+
+                def _ligne_mines(r: pd.Series, est_total: bool) -> dict:
+                    titre = r["hs6"] if est_total else _titre_produit(r["hs6"], noms_produits)
+                    sous_titre = (f"1er : {r['top_nom']} ({r['top_valeur']:,.0f} {unite}) "
+                                  f"· {r['nb_total']} au total")
+                    return {
+                        "rang": r["rang_qc"], "titre": titre, "valeur": r["valeur_qc"],
+                        "sous_titre": sous_titre, "highlight": r["rang_qc"] == 1,
+                    }
+
+                df_total_global = industrie_miniere_total.get(flux_val, pd.DataFrame())
+                if df_total_global.empty:
+                    st.info("Aucun total calculable.")
+                else:
+                    lignes_total_global = [_ligne_mines(r, True) for _, r in df_total_global.iterrows()]
+                    st.markdown(
+                        _html_leaderboard(lignes_total_global, unite, "Catégorie"), unsafe_allow_html=True
+                    )
+
                 for nom_stade, prefixes_stade in STADES_INDUSTRIE_MINIERE.items():
                     df_stade = industrie_miniere_resultat.get(nom_stade, {}).get(flux_val, pd.DataFrame())
+                    df_total_stade = industrie_miniere_totaux_stade.get(nom_stade, {}).get(flux_val, pd.DataFrame())
                     with st.expander(f"🔍 {nom_stade}"):
-                        if df_stade.empty:
+                        if df_stade.empty and df_total_stade.empty:
                             st.info("Aucun résultat.")
-                        else:
+                            continue
+                        lignes_stade = []
+                        if not df_total_stade.empty:
+                            lignes_stade += [_ligne_mines(r, True) for _, r in df_total_stade.iterrows()]
+                        if not df_stade.empty:
                             df_stade_triee = df_stade.sort_values("rang_qc")
-                            lignes_stade = [
-                                {
-                                    "rang": r["rang_qc"],
-                                    "titre": _titre_produit(r["hs6"], noms_produits),
-                                    "valeur": r["valeur_qc"],
-                                    "sous_titre": (f"1er : {r['top_nom']} ({r['top_valeur']:,.0f} {unite}) "
-                                                   f"· {r['nb_total']} au total"),
-                                    "highlight": r["rang_qc"] == 1,
-                                }
-                                for _, r in df_stade_triee.iterrows()
-                            ]
-                            st.markdown(
-                                _html_leaderboard(lignes_stade, unite, "Produit"), unsafe_allow_html=True
-                            )
+                            lignes_stade += [_ligne_mines(r, False) for _, r in df_stade_triee.iterrows()]
+                        st.markdown(
+                            _html_leaderboard(lignes_stade, unite, "Produit"), unsafe_allow_html=True
+                        )
 
             for nom_cat in CATEGORIES_FIXES:
                 df_cat = categories_resultat.get(nom_cat, {}).get(flux_val, pd.DataFrame())
@@ -720,4 +771,5 @@ else:
     with onglet_vue_ensemble:
         _afficher_vue_ensemble(top5, classement_total, categories_resultat,
                                 etat_ve, unite, noms_geo, nom_groupe_etats_actif, noms_produits,
-                                industrie_miniere_resultat)
+                                industrie_miniere_resultat, industrie_miniere_totaux_stade,
+                                industrie_miniere_total)
