@@ -65,6 +65,16 @@ _COULEUR_HIGHLIGHT = "#1d6fd6"  # bleu -- QC dans les top10, ou #1 dans le top25
 _ICONE_HIGHLIGHT = "⚜️"
 
 
+def _titre_produit(code: str, noms_produits: dict) -> str:
+    """Titre lisible pour un code SH -- ajoute la description du
+    référentiel_produits.csv si trouvée. Repli propre sur le code seul si
+    le référentiel est absent ou ne connaît pas ce code précis."""
+    description = noms_produits.get(str(code))
+    if description:
+        return f"SH {code} — {description}"
+    return f"SH {code}"
+
+
 def _html_leaderboard(lignes: list[dict], unite: str, libelle_colonne: str,
                        decimales: int = 0) -> str:
     """Rendu HTML type 'site web' (liste/leaderboard), réutilisé pour le
@@ -120,7 +130,7 @@ def _html_leaderboard(lignes: list[dict], unite: str, libelle_colonne: str,
 def _afficher_bloc_flux(flux_val: str, prefixe: str, df_affiche: pd.DataFrame,
                          df_detail: pd.DataFrame, df_top10: pd.DataFrame, unite: str,
                          annees_selectionnees: list[int], noms_geo: dict,
-                         devise_resultat: str) -> None:
+                         devise_resultat: str, noms_produits: dict) -> None:
     """Affiche les 4 sous-onglets (Résumé/Détail/Tendance/Données) pour UN
     SEUL sens de flux (DE=Fournisseur ou TI=Client) -- appelée une fois par
     onglet de haut niveau, sur les mêmes df_affiche/df_detail/df_top10
@@ -167,7 +177,7 @@ def _afficher_bloc_flux(flux_val: str, prefixe: str, df_affiche: pd.DataFrame,
 
                 lignes_top25 = []
                 for _, r in df_tri.iterrows():
-                    titre = f"SH4 {r['hs6']}"
+                    titre = _titre_produit(r["hs6"], noms_produits)
                     if plusieurs_partenaires_resume:
                         titre += f" · {r['Partenaire']}"
                     sous_titre = (f"1er : {r['top_nom']} ({r['top_valeur']:,.0f} {unite}) "
@@ -239,7 +249,7 @@ def _afficher_bloc_flux(flux_val: str, prefixe: str, df_affiche: pd.DataFrame,
                     (df_top10_flux["annee"] == g["annee"])
                 ].sort_values("rang")
 
-                titre = [f"SH4 {g['hs6']}"]
+                titre = [_titre_produit(g["hs6"], noms_produits)]
                 if plusieurs_partenaires:
                     titre.append(noms_geo.get(g["partenaire"], g["partenaire"]))
                 if plusieurs_annees:
@@ -531,7 +541,8 @@ devise_resultat = st.session_state.get("rc_devise_resultat", "USD")
 
 def _afficher_vue_ensemble(top5: dict, classement_total: dict, categories_resultat: dict,
                             etat_ve: str, unite: str, noms_geo: dict,
-                            nom_groupe_etats_actif: str | None = None) -> None:
+                            nom_groupe_etats_actif: str | None = None,
+                            noms_produits: dict | None = None) -> None:
     """Vue d'ensemble -- indépendante de la sélection Top25/personnalisée en
     cours, toujours 'tous produits' (ISQ). Supporte les groupes d'états
     (nom_groupe_etats_actif) : top5/classement/catégories portent alors sur
@@ -541,6 +552,7 @@ def _afficher_vue_ensemble(top5: dict, classement_total: dict, categories_result
     total TOUJOURS affichés ensemble (pas scindés Fournisseur/Client) ;
     seules les catégories fixes changent de sens, via leurs propres
     sous-onglets."""
+    noms_produits = noms_produits or {}
     if not top5 or not classement_total:
         st.info("Configure tes filtres dans la barre latérale, puis clique **Extraire**.")
         return
@@ -561,7 +573,7 @@ def _afficher_vue_ensemble(top5: dict, classement_total: dict, categories_result
                     st.info("Aucune donnée.")
                 else:
                     lignes5 = [
-                        {"rang": i + 1, "titre": f"SH4 {r.hs6}", "valeur": r.valeur / 1e6}
+                        {"rang": i + 1, "titre": _titre_produit(r.hs6, noms_produits), "valeur": r.valeur / 1e6}
                         for i, r in enumerate(df5.itertuples())
                     ]
                     st.markdown(
@@ -610,7 +622,7 @@ def _afficher_vue_ensemble(top5: dict, classement_total: dict, categories_result
                     df_total_ligne = df_cat[est_total_mask]
 
                     def _ligne_leaderboard(r: pd.Series, est_total: bool) -> dict:
-                        titre = r["hs6"] if est_total else f"SH4 {r['hs6']}"
+                        titre = r["hs6"] if est_total else _titre_produit(r["hs6"], noms_produits)
                         sous_titre = (f"1er : {r['top_nom']} ({r['top_valeur']:,.0f} {unite}) "
                                       f"· {r['nb_total']} au total")
                         return {
@@ -644,6 +656,7 @@ if df_affiche.empty:
     st.info("Configure tes filtres dans la barre latérale, puis clique **Extraire**.")
 else:
     noms_geo = d.referentiel_geo()
+    noms_produits = d.referentiel_produits()
     unite = devise_resultat
 
     onglet_fournisseur, onglet_client, onglet_vue_ensemble = st.tabs([
@@ -654,10 +667,10 @@ else:
 
     with onglet_fournisseur:
         _afficher_bloc_flux("DE", "de", df_affiche, df_detail, df_top10, unite,
-                             annees_selectionnees, noms_geo, devise_resultat)
+                             annees_selectionnees, noms_geo, devise_resultat, noms_produits)
     with onglet_client:
         _afficher_bloc_flux("TI", "ti", df_affiche, df_detail, df_top10, unite,
-                             annees_selectionnees, noms_geo, devise_resultat)
+                             annees_selectionnees, noms_geo, devise_resultat, noms_produits)
     with onglet_vue_ensemble:
         _afficher_vue_ensemble(top5, classement_total, categories_resultat,
-                                etat_ve, unite, noms_geo, nom_groupe_etats_actif)
+                                etat_ve, unite, noms_geo, nom_groupe_etats_actif, noms_produits)

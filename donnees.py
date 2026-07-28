@@ -223,6 +223,51 @@ REFERENTIEL_GEO_DISPONIBLE = _CHEMIN_REFERENTIEL_CSV.exists()
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# RÉFÉRENTIEL PRODUITS — correspondance code SH (2, 4 ou 6 chiffres) -> description
+# ═══════════════════════════════════════════════════════════════════════════
+# Cherche referentiel_produits.csv (colonnes : code, description) déposé par
+# l'utilisateur à la racine du repo -- même pattern que referentiel_geo.csv :
+# un seul dict plat {code: description}, peu importe la longueur du code
+# (2/4/6 chiffres, correspondance exacte -- pas de préfixe ici, contrairement
+# à hs6_prefixes côté extraction). Si absent, repli propre : le code sert de
+# "description" (via .get(code, code) côté appelant), aucun flag à activer.
+_CHEMIN_REFERENTIEL_PRODUITS_CSV = _ICI / "referentiel_produits.csv"
+
+
+@st.cache_data(show_spinner=False)
+def _charger_referentiel_produits(_mtime_cle: float) -> dict[str, str]:
+    """Retourne {code: description}. Dict vide si le CSV est introuvable ou
+    si les colonnes attendues ne sont pas trouvées."""
+    if _CHEMIN_REFERENTIEL_PRODUITS_CSV.exists():
+        try:
+            df_ref = pd.read_csv(_CHEMIN_REFERENTIEL_PRODUITS_CSV, dtype=str)
+            col_code = next((c for c in df_ref.columns if c.lower() in ("code", "code_sh", "hs6", "hs")), None)
+            col_desc = next((c for c in df_ref.columns if c.lower() in ("description", "desc", "libelle", "nom")), None)
+            if col_code and col_desc:
+                # .strip() sur les codes -- un espace résiduel (fréquent après
+                # un copier-coller Excel) casserait le .get(code, code) exact
+                # côté appelant sans aucune erreur visible, juste une
+                # description manquante silencieuse.
+                codes = df_ref[col_code].astype(str).str.strip()
+                descriptions = df_ref[col_desc].astype(str).str.strip()
+                return dict(zip(codes, descriptions))
+        except Exception:
+            pass
+    return {}
+
+
+def referentiel_produits() -> dict[str, str]:
+    """Dict {code: description}, code SH de 2, 4 ou 6 chiffres selon la
+    ligne. Vide si aucun référentiel trouvé -- les appelants doivent
+    utiliser .get(code, code) ou .get(code, "") pour retomber proprement."""
+    mtime = _mtime(str(_CHEMIN_REFERENTIEL_PRODUITS_CSV)) if _CHEMIN_REFERENTIEL_PRODUITS_CSV.exists() else 0.0
+    return _charger_referentiel_produits(mtime)
+
+
+REFERENTIEL_PRODUITS_DISPONIBLE = _CHEMIN_REFERENTIEL_PRODUITS_CSV.exists()
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # TAUX DE CHANGE ANNUEL CAD/USD — CONVERSION DE DEVISE
 # ═══════════════════════════════════════════════════════════════════════════
 # taux_change_cad_usd.csv : (annee, cad_pour_1_usd) -- alimenté par
