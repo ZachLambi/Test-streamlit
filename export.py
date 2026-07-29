@@ -531,3 +531,10 @@ def _ajouter_feuille_sommaires(writer, df_extraction: pd.DataFrame, nom_table: s
             ws.column_dimensions[lettre].width = 16
 
     ws.freeze_panes = "A4"
+
+
+def exporter_csv(df_principal: pd.DataFrame) -> bytes:
+    """CSV du tableau PRINCIPAL uniquement (un CSV = une seule table par
+    nature — les tableaux Part de marché/Rang, s'il y en a, ne sont
+    disponibles qu'en Excel, en feuilles séparées)."""
+    return df_principal.to_csv(index=False).encode("utf-8-sig")  # BOM pour Excel FR
