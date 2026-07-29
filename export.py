@@ -222,6 +222,8 @@ def exporter_excel(tables: dict[str, pd.DataFrame], note_unite: str) -> bytes:
                        "Code HS6", "Mesure", "Source"}
 
     buffer = BytesIO()
+    nom_table_extraction = None
+    df_extraction_ref = None
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         for compteur_feuille, (nom_feuille, df_table) in enumerate(tables.items()):
             if df_table is None or df_table.empty:
@@ -317,6 +319,9 @@ def exporter_excel(tables: dict[str, pd.DataFrame], note_unite: str) -> bytes:
             plage = f"A{ligne_entete}:{get_column_letter(nb_colonnes)}{derniere_ligne_donnees}"
             nom_table = f"T_{compteur_feuille}_{nom_feuille_court}"
             nom_table = "".join(c if c.isalnum() else "_" for c in nom_table)[:31]
+            if nom_feuille == "Extraction":
+                nom_table_extraction = nom_table
+                df_extraction_ref = df_table
             tableau = Table(displayName=nom_table, ref=plage)
             tableau.tableStyleInfo = TableStyleInfo(
                 name="TableStyleLight1", showRowStripes=not a_mesure,
@@ -339,11 +344,190 @@ def exporter_excel(tables: dict[str, pd.DataFrame], note_unite: str) -> bytes:
                 lettre_gel = "A"
             ws.freeze_panes = f"{lettre_gel}{premiere_ligne_donnees}"
 
+        # ── Feuille "Sommaires" -- formules SUMIFS live (pas des valeurs
+        # Python figées), référencent le Tableau Excel "Extraction" -- se
+        # mettent à jour automatiquement si son contenu change. ──
+        if nom_table_extraction and df_extraction_ref is not None:
+            _ajouter_feuille_sommaires(writer, df_extraction_ref, nom_table_extraction)
+
     return buffer.getvalue()
 
 
-def exporter_csv(df_principal: pd.DataFrame) -> bytes:
-    """CSV du tableau PRINCIPAL uniquement (un CSV = une seule table par
-    nature — les tableaux Part de marché/Rang, s'il y en a, ne sont
-    disponibles qu'en Excel, en feuilles séparées)."""
-    return df_principal.to_csv(index=False).encode("utf-8-sig")  # BOM pour Excel FR
+def _ajouter_feuille_sommaires(writer, df_extraction: pd.DataFrame, nom_table: str) -> None:
+    """Feuille "Sommaires" -- toutes les sommes en formules Excel (SUMIFS)
+    LIVE, jamais des valeurs Python figées -- se recalculent si la feuille
+    Extraction est modifiée à la main. Uniquement les lignes "Valeur"
+    (jamais "Variation annuelle (%)", qui ne se somme pas).
+
+    Deux blocs :
+      1. Recherche interactive -- des cellules à menu déroulant (Flux +
+         Origine/Destination, ou Flux + Code HS6) et le résultat (toutes
+         les années, en ligne) apparaît juste à côté, recalculé en direct
+         si on change la sélection. Pas de sélecteur d'année séparé --
+         les années sont en colonnes dans Extraction, un sélecteur
+         dynamique demanderait un INDEX/MATCH sur les en-têtes (fragile,
+         un nombre saisi contre un en-tête texte est un piège classique
+         Excel) -- afficher toutes les années évite ce risque.
+      2. Tableau exhaustif -- une ligne par combinaison réellement présente
+         dans les données (déjà en place, gardé tel quel)."""
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    if "Mesure" not in df_extraction.columns:
+        return
+    colonnes_annees = _colonnes_annees(df_extraction)
+    if not colonnes_annees:
+        return
+
+    df_valeur = df_extraction[df_extraction["Mesure"] == "Valeur"]
+    FOND_ENTETE = PatternFill(start_color="E8EAED", end_color="E8EAED", fill_type="solid")
+    FOND_SAISIE = PatternFill(start_color="FFF9E6", end_color="FFF9E6", fill_type="solid")
+
+    ws = writer.book.create_sheet("Sommaires")
+    ws.cell(1, 1, "Sommes calculées par formule Excel (SUMIFS) sur la feuille "
+                   "Extraction -- se mettent à jour si son contenu change.").font = Font(italic=True, size=9)
+
+    # ── Listes pour les menus déroulants -- écrites loin à droite, hors du
+    # champ visuel normal, jamais modifiées à la main. ──
+    col_listes = len(colonnes_annees) + 8
+    lettre_listes = lambda decalage: get_column_letter(col_listes + decalage)  # noqa: E731
+
+    def _ecrire_liste(decalage: int, titre: str, valeurs) -> str:
+        lettre = lettre_listes(decalage)
+        ws.cell(1, col_listes + decalage, titre).font = Font(bold=True, size=9)
+        for i, v in enumerate(sorted(set(valeurs)), start=2):
+            ws.cell(i, col_listes + decalage, v)
+        return f"${lettre}$2:${lettre}${1 + len(set(valeurs))}"
+
+    plage_flux = _ecrire_liste(0, "Flux (liste)", df_valeur["Flux"]) if "Flux" in df_valeur.columns else None
+    plage_origine = _ecrire_liste(1, "Origine (liste)", df_valeur["Origine"]) if "Origine" in df_valeur.columns else None
+    plage_destination = _ecrire_liste(2, "Destination (liste)", df_valeur["Destination"]) if "Destination" in df_valeur.columns else None
+    plage_hs6 = _ecrire_liste(3, "Code HS6 (liste)", df_valeur["Code HS6"]) if "Code HS6" in df_valeur.columns else None
+
+    def _validation(plage: str) -> DataValidation:
+        dv = DataValidation(type="list", formula1=f"={plage}", allow_blank=True)
+        ws.add_data_validation(dv)
+        return dv
+
+    ligne = 3
+    ws.cell(ligne, 1, "🔍 Recherche interactive").font = Font(bold=True, size=13)
+    ligne += 2
+
+    # ── Panneau 1 : Flux + Origine + Destination -> total tous produits ──
+    if "Flux" in df_valeur.columns and "Origine" in df_valeur.columns and "Destination" in df_valeur.columns:
+        ws.cell(ligne, 1, "Total tous produits, pour :").font = Font(bold=True)
+        ligne += 1
+        for j, libelle in enumerate(["Flux", "Origine", "Destination"], start=1):
+            c = ws.cell(ligne, j, libelle)
+            c.font, c.fill = Font(bold=True), FOND_ENTETE
+            c.alignment = Alignment(horizontal="center", vertical="center")
+        for j, annee in enumerate(colonnes_annees, start=4):
+            c = ws.cell(ligne, j, annee)
+            c.font, c.fill = Font(bold=True), FOND_ENTETE
+            c.alignment = Alignment(horizontal="center", vertical="center")
+        ligne_saisie_1 = ligne + 1
+        for col_idx, plage in zip((1, 2, 3), (plage_flux, plage_origine, plage_destination)):
+            cellule = ws.cell(ligne_saisie_1, col_idx)
+            cellule.fill = FOND_SAISIE
+            cellule.alignment = Alignment(horizontal="center", vertical="center")
+            if plage:
+                _validation(plage).add(cellule)
+        criteres_1 = (f',{nom_table}[Flux],$A${ligne_saisie_1}'
+                      f',{nom_table}[Origine],$B${ligne_saisie_1}'
+                      f',{nom_table}[Destination],$C${ligne_saisie_1}')
+        for j, annee in enumerate(colonnes_annees, start=4):
+            formule = f'=SUMIFS({nom_table}[{annee}]{criteres_1},{nom_table}[Mesure],"Valeur")'
+            cellule = ws.cell(ligne_saisie_1, j, formule)
+            cellule.number_format = "#,##0"
+            cellule.alignment = Alignment(horizontal="center", vertical="center")
+        ws.cell(ligne_saisie_1, 1).comment = None
+        ligne = ligne_saisie_1 + 2
+
+    # ── Panneau 2 : Flux + Code HS6 -> total tous pays ──
+    if "Flux" in df_valeur.columns and "Code HS6" in df_valeur.columns:
+        ws.cell(ligne, 1, "Total tous pays, pour :").font = Font(bold=True)
+        ligne += 1
+        for j, libelle in enumerate(["Flux", "Code HS6"], start=1):
+            c = ws.cell(ligne, j, libelle)
+            c.font, c.fill = Font(bold=True), FOND_ENTETE
+            c.alignment = Alignment(horizontal="center", vertical="center")
+        for j, annee in enumerate(colonnes_annees, start=3):
+            c = ws.cell(ligne, j, annee)
+            c.font, c.fill = Font(bold=True), FOND_ENTETE
+            c.alignment = Alignment(horizontal="center", vertical="center")
+        ligne_saisie_2 = ligne + 1
+        for col_idx, plage in zip((1, 2), (plage_flux, plage_hs6)):
+            cellule = ws.cell(ligne_saisie_2, col_idx)
+            cellule.fill = FOND_SAISIE
+            cellule.alignment = Alignment(horizontal="center", vertical="center")
+            if plage:
+                _validation(plage).add(cellule)
+        criteres_2 = (f',{nom_table}[Flux],$A${ligne_saisie_2}'
+                      f',{nom_table}[Code HS6],$B${ligne_saisie_2}')
+        for j, annee in enumerate(colonnes_annees, start=3):
+            formule = f'=SUMIFS({nom_table}[{annee}]{criteres_2},{nom_table}[Mesure],"Valeur")'
+            cellule = ws.cell(ligne_saisie_2, j, formule)
+            cellule.number_format = "#,##0"
+            cellule.alignment = Alignment(horizontal="center", vertical="center")
+        ligne = ligne_saisie_2 + 3
+    else:
+        ligne += 1
+
+    ws.cell(ligne, 1, "Cellules jaunes = à remplir (menu déroulant). "
+                       "Le résultat apparaît automatiquement à droite.").font = Font(italic=True, size=9, color="808080")
+    ligne += 2
+
+    # ── Tableau exhaustif -- une ligne par combinaison présente dans les
+    # données (inchangé, gardé en dessous du panneau interactif). ──
+    def _ecrire_tableau_sommaire(titre: str, cles: list[str], ligne_depart: int) -> int:
+        cles_presentes = [c for c in cles if c in df_extraction.columns]
+        if not cles_presentes:
+            return ligne_depart
+        combos = df_valeur[cles_presentes].drop_duplicates().reset_index(drop=True)
+
+        ws.cell(ligne_depart, 1, titre).font = Font(bold=True, size=12)
+        ligne_entete = ligne_depart + 1
+        for i, cle in enumerate(cles_presentes, start=1):
+            c = ws.cell(ligne_entete, i, cle)
+            c.font, c.fill = Font(bold=True), FOND_ENTETE
+            c.alignment = Alignment(horizontal="center", vertical="center")
+        for j, annee in enumerate(colonnes_annees, start=len(cles_presentes) + 1):
+            c = ws.cell(ligne_entete, j, annee)
+            c.font, c.fill = Font(bold=True), FOND_ENTETE
+            c.alignment = Alignment(horizontal="center", vertical="center")
+
+        lettres_cles = [get_column_letter(k) for k in range(1, len(cles_presentes) + 1)]
+        for i in range(len(combos)):
+            ligne_excel = ligne_entete + 1 + i
+            for k, cle in enumerate(cles_presentes):
+                cellule = ws.cell(ligne_excel, k + 1, combos.iloc[i][cle])
+                cellule.alignment = Alignment(horizontal="left", vertical="center")
+            criteres = "".join(
+                f',{nom_table}[{cle}],${lettres_cles[k]}{ligne_excel}'
+                for k, cle in enumerate(cles_presentes)
+            )
+            for j, annee in enumerate(colonnes_annees, start=len(cles_presentes) + 1):
+                formule = f'=SUMIFS({nom_table}[{annee}]{criteres},{nom_table}[Mesure],"Valeur")'
+                cellule = ws.cell(ligne_excel, j, formule)
+                cellule.number_format = "#,##0"
+                cellule.alignment = Alignment(horizontal="center", vertical="center")
+
+        return ligne_entete + 1 + len(combos)
+
+    ligne = _ecrire_tableau_sommaire(
+        "Total tous produits, par pays × flux (toutes les combinaisons présentes)",
+        ["Flux", "Origine", "Destination"], ligne,
+    )
+    ligne += 2
+    ligne = _ecrire_tableau_sommaire(
+        "Total tous pays, par flux × produit (toutes les combinaisons présentes)",
+        ["Flux", "Code HS6"], ligne,
+    )
+
+    for k in range(1, max(len(colonnes_annees) + 4, 5)):
+        lettre = get_column_letter(k)
+        if ws.column_dimensions[lettre].width is None:
+            ws.column_dimensions[lettre].width = 16
+
+    ws.freeze_panes = "A4"
