@@ -180,18 +180,50 @@ def exporter_excel(tables: dict[str, pd.DataFrame], note_unite: str) -> bytes:
     """Génère un .xlsx avec UNE FEUILLE PAR TABLE fournie (ex: "Extraction",
     "Part de marché", "Rang") — chaque table déjà mise en forme par
     mettre_en_forme_principal()/mettre_en_forme_metrique(). Tables vides
-    ignorées. En-têtes en gras avec fond, colonnes ajustées, volets gelés
-    sur chaque feuille. Retourne les bytes du fichier.
+    ignorées.
 
-    Import openpyxl différé (dans la fonction, pas en haut du module) —
+    Mise en forme (beauté ET praticité -- pas un compromis, les deux
+    viennent des mêmes leviers) :
+      - Vrai Tableau Excel (ListObject) sur chaque feuille -- filtre/tri
+        natifs, bandes de couleur intégrées, plage nommée qui s'étend
+        automatiquement. Remplace le remplissage manuel plutôt que de
+        s'y ajouter.
+      - Bandes de couleur par PAIRE (Valeur+Variation), pas par ligne --
+        la structure empilée n'est pas visuellement évidente ligne par
+        ligne sinon. Table native SANS bandes pour ces feuilles (bandes
+        gérées manuellement) ; bandes NATIVES pour les feuilles métrique
+        simples (Part de marché/Rang, 1 ligne = 1 groupe, la bande
+        native suffit).
+      - Bordure fine au-dessus de chaque nouveau groupe -- séparateur
+        visuel léger entre les séries.
+      - Cellules numériques centrées horizontal+vertical (sur demande
+        explicite) ; colonnes d'identité (texte) alignées à gauche,
+        centrées verticalement pour la cohérence des lignes.
+      - Gel des volets sur LIGNES ET COLONNES -- jusqu'à la première
+        colonne d'année, pour garder les colonnes d'identité visibles en
+        scrollant à travers plusieurs années.
+      - Couleur d'onglet par feuille reconnue (Extraction/Part de
+        marché/Rang) -- navigation plus rapide entre feuilles.
+
+    Import openpyxl différé (dans la fonction, pas en haut du module) --
     évite un conflit bas niveau observé entre openpyxl et DuckDB quand les
     deux sont chargés dans le même contexte avant tout appel Excel réel."""
-    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
     from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+
+    COULEURS_ONGLETS = {
+        "Extraction": "1F4E78", "Part de marché": "2E7D32", "Rang": "B8860B",
+    }
+    FOND_ENTETE = PatternFill(start_color="E8EAED", end_color="E8EAED", fill_type="solid")
+    FOND_BANDE_GROUPE = PatternFill(start_color="F2F5FA", end_color="F2F5FA", fill_type="solid")
+    BORDURE_GROUPE = Side(style="thin", color="B7B7B7")
+    COLONNES_TEXTE = {"Flux", "Origine", "Type origine", "Destination", "Type destination",
+                       "Code HS6", "Mesure", "Source"}
 
     buffer = BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        for nom_feuille, df_table in tables.items():
+        for compteur_feuille, (nom_feuille, df_table) in enumerate(tables.items()):
             if df_table is None or df_table.empty:
                 continue
             nom_feuille_court = nom_feuille[:31]  # limite Excel
@@ -200,34 +232,112 @@ def exporter_excel(tables: dict[str, pd.DataFrame], note_unite: str) -> bytes:
 
             ws.cell(row=1, column=1, value=f"Unités : {note_unite}").font = Font(italic=True, size=9)
 
-            fond_entete = PatternFill(start_color="E8EAED", end_color="E8EAED", fill_type="solid")
-            for col_idx, nom_col in enumerate(df_table.columns, start=1):
-                cellule = ws.cell(row=2, column=col_idx)
-                cellule.font = Font(bold=True)
-                cellule.fill = fond_entete
-                cellule.alignment = Alignment(horizontal="center")
+            nb_lignes = len(df_table)
+            nb_colonnes = len(df_table.columns)
+            ligne_entete = 2
+            premiere_ligne_donnees = 3
+            derniere_ligne_donnees = premiere_ligne_donnees + nb_lignes - 1
+            a_mesure = "Mesure" in df_table.columns
 
+            # ── En-têtes : centrées horizontal + vertical, gras, fond gris ──
+            for col_idx in range(1, nb_colonnes + 1):
+                cellule = ws.cell(row=ligne_entete, column=col_idx)
+                cellule.font = Font(bold=True)
+                cellule.fill = FOND_ENTETE
+                cellule.alignment = Alignment(horizontal="center", vertical="center")
+
+            # ── Largeur des colonnes ──
             for col_idx, nom_col in enumerate(df_table.columns, start=1):
                 lettre = get_column_letter(col_idx)
                 largeur_contenu = df_table[nom_col].astype(str).str.len().max()
                 largeur = max(len(str(nom_col)), int(largeur_contenu) if pd.notna(largeur_contenu) else 10) + 2
                 ws.column_dimensions[lettre].width = min(largeur, 40)
 
-            # Format numérique '#,##0' sur les colonnes années, SEULEMENT
-            # pour les lignes "Valeur" (pas "Variation annuelle (%)", qui
-            # partage les mêmes colonnes mais reste un pourcentage). Le
-            # séparateur affiché dépend des paramètres régionaux de l'Excel
-            # qui ouvre le fichier — voir mettre_en_forme_principal().
+            # ── Alignement des cellules de données : chiffres centrés,
+            # texte (identité) aligné à gauche mais centré verticalement ──
+            for row_idx in range(premiere_ligne_donnees, derniere_ligne_donnees + 1):
+                for col_idx, nom_col in enumerate(df_table.columns, start=1):
+                    cellule = ws.cell(row_idx, col_idx)
+                    if nom_col in COLONNES_TEXTE:
+                        cellule.alignment = Alignment(horizontal="left", vertical="center")
+                    else:
+                        cellule.alignment = Alignment(horizontal="center", vertical="center")
+
+            # ── Formats numériques ──
             colonnes_annees = _colonnes_annees(df_table)
-            if "Mesure" in df_table.columns and colonnes_annees:
+            if a_mesure and colonnes_annees:
+                # '#,##0' seulement sur la ligne "Valeur" (pas "Variation
+                # annuelle (%)", qui partage les mêmes colonnes mais reste
+                # un pourcentage sans format spécial imposé).
                 idx_colonnes_annees = [df_table.columns.get_loc(c) + 1 for c in colonnes_annees]
                 for i, valeur_mesure in enumerate(df_table["Mesure"]):
                     if valeur_mesure == "Valeur":
-                        ligne_excel = i + 3  # +1 (1-index) +1 (note) +1 (en-tête)
+                        ligne_excel = premiere_ligne_donnees + i
                         for col_idx in idx_colonnes_annees:
                             ws.cell(ligne_excel, col_idx).number_format = "#,##0"
+            elif not a_mesure and colonnes_annees:
+                # Feuilles métrique simples (Part de marché/Rang) -- pas de
+                # colonne "Mesure" pour distinguer, le format dépend du nom
+                # de la feuille. Pas de format Excel "%" natif : les valeurs
+                # sont déjà en points de pourcentage (12.3, pas 0.123) --
+                # appliquer "%" les multiplierait par 100 par erreur.
+                format_annees = "0" if "rang" in nom_feuille.lower() else "0.0"
+                for col in colonnes_annees:
+                    col_idx = df_table.columns.get_loc(col) + 1
+                    for row_idx in range(premiere_ligne_donnees, derniere_ligne_donnees + 1):
+                        ws.cell(row_idx, col_idx).number_format = format_annees
 
-            ws.freeze_panes = "A3"
+            # ── Bandes de couleur PAR GROUPE (paire Valeur/Variation) +
+            # bordure de séparation -- seulement pour les feuilles avec
+            # "Mesure" (empilement) ; les feuilles métrique simples (1 ligne
+            # = 1 groupe) utilisent la bande NATIVE du Tableau Excel à la
+            # place (showRowStripes=True plus bas). ──
+            if a_mesure:
+                cles_identite = [c for c in ["Flux", "Origine", "Destination", "Code HS6"]
+                                  if c in df_table.columns]
+                cle_precedente = None
+                bande_active = False
+                for i in range(nb_lignes):
+                    ligne_excel = premiere_ligne_donnees + i
+                    cle_courante = tuple(df_table.iloc[i][c] for c in cles_identite) if cles_identite else i
+                    nouveau_groupe = cle_courante != cle_precedente
+                    if nouveau_groupe:
+                        bande_active = not bande_active
+                        for col_idx in range(1, nb_colonnes + 1):
+                            cellule = ws.cell(ligne_excel, col_idx)
+                            b = cellule.border
+                            cellule.border = Border(top=BORDURE_GROUPE, left=b.left,
+                                                     right=b.right, bottom=b.bottom)
+                    if bande_active:
+                        for col_idx in range(1, nb_colonnes + 1):
+                            ws.cell(ligne_excel, col_idx).fill = FOND_BANDE_GROUPE
+                    cle_precedente = cle_courante
+
+            # ── Tableau Excel natif (filtre/tri, plage nommée) ──
+            plage = f"A{ligne_entete}:{get_column_letter(nb_colonnes)}{derniere_ligne_donnees}"
+            nom_table = f"T_{compteur_feuille}_{nom_feuille_court}"
+            nom_table = "".join(c if c.isalnum() else "_" for c in nom_table)[:31]
+            tableau = Table(displayName=nom_table, ref=plage)
+            tableau.tableStyleInfo = TableStyleInfo(
+                name="TableStyleLight1", showRowStripes=not a_mesure,
+                showFirstColumn=False, showLastColumn=False, showColumnStripes=False,
+            )
+            ws.add_table(tableau)
+
+            # ── Couleur d'onglet ──
+            couleur_onglet = COULEURS_ONGLETS.get(nom_feuille)
+            if couleur_onglet:
+                ws.sheet_properties.tabColor = couleur_onglet
+
+            # ── Gel des volets : lignes ET colonnes -- jusqu'à la première
+            # colonne d'année, pour garder les colonnes d'identité visibles
+            # en scrollant à travers plusieurs années. ──
+            if colonnes_annees:
+                idx_premiere_annee = df_table.columns.get_loc(colonnes_annees[0]) + 1
+                lettre_gel = get_column_letter(idx_premiere_annee)
+            else:
+                lettre_gel = "A"
+            ws.freeze_panes = f"{lettre_gel}{premiere_ligne_donnees}"
 
     return buffer.getvalue()
 
