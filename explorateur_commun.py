@@ -639,23 +639,44 @@ def _selecteur_dimension(df: pd.DataFrame, colonne: str, libelle: str, source: s
 def _afficher_graphiques(df: pd.DataFrame, noms_geo: dict[str, str], avec_variation: bool,
                           unite: str, source: str) -> None:
     """Onglet Graphiques : un menu déroulant par dimension qui varie dans
-    l'extraction (Flux/Origine/Destination/Code SH) pour isoler rapidement
-    un sous-ensemble (ex: toutes les exportations d'un pays) -- plus
-    simple qu'une liste plate de toutes les combinaisons à cocher une
-    par une."""
-    LIBELLES_DIMENSIONS = {"flux": "Flux", "origine": "Origine",
-                            "destination": "Destination", "hs6": "Code SH"}
-    dimensions_actives = [c for c in ["flux", "origine", "destination", "hs6"]
-                          if c in df.columns and df[c].nunique() > 1]
+    l'extraction, pour isoler rapidement un sous-ensemble (ex: toutes les
+    exportations d'un pays) -- plus simple qu'une liste plate de toutes
+    les combinaisons à cocher une par une.
 
-    df_filtre = df
+    Sources SYMÉTRIQUES (BACI) : Origine/Destination brutes = "Pays 1" /
+    "Pays 2", sans transformation -- aucun des deux côtés n'a de sens fixe.
+
+    Sources DIRECTIONNELLES (ISQ/CIMT/Census) : PAS Origine/Destination
+    brutes -- ces colonnes s'INVERSENT selon le flux (DE/TE : origine =
+    domestique ; TI : destination = domestique, voir extraire() dans
+    donnees.py). Un seul menu "Origine" mélangerait donc provinces/Québec
+    ET pays partenaires dès que DE et TI sont extraits ensemble. On dérive
+    plutôt "Domestique"/"Partenaire" à partir du flux -- pour ISQ,
+    Domestique n'a qu'une seule valeur (Québec) et le menu ne s'affiche
+    même pas (comme Flux quand un seul est extrait) ; pour CIMT/Census,
+    Domestique varie (provinces / états) et le menu apparaît."""
+    df_travail = df.copy()
+
+    if source_symetrique(source):
+        candidats = [("flux", "Flux", None), ("origine", "Pays 1", noms_geo),
+                     ("destination", "Pays 2", noms_geo), ("hs6", "Code SH", None)]
+    else:
+        est_ti = df_travail.get("flux", pd.Series(dtype=str)) == "TI"
+        df_travail["_domestique"] = df_travail["origine"].where(~est_ti, df_travail["destination"])
+        df_travail["_partenaire"] = df_travail["destination"].where(~est_ti, df_travail["origine"])
+        candidats = [("flux", "Flux", None), ("_domestique", "Domestique", noms_geo),
+                     ("_partenaire", "Partenaire", noms_geo), ("hs6", "Code SH", None)]
+
+    dimensions_actives = [(col, lib, noms) for col, lib, noms in candidats
+                          if col in df_travail.columns and df_travail[col].nunique() > 1]
+
+    df_filtre = df_travail
     if dimensions_actives:
         colonnes_widgets = st.columns(len(dimensions_actives))
-        for col_widget, dim in zip(colonnes_widgets, dimensions_actives):
+        for col_widget, (colonne, libelle, noms) in zip(colonnes_widgets, dimensions_actives):
             with col_widget:
-                noms = noms_geo if dim in ("origine", "destination") else None
-                choix = _selecteur_dimension(df, dim, LIBELLES_DIMENSIONS[dim], source, noms)
-            df_filtre = df_filtre[df_filtre[dim].isin(choix)]
+                choix = _selecteur_dimension(df_travail, colonne, libelle, source, noms)
+            df_filtre = df_filtre[df_filtre[colonne].isin(choix)]
 
     if df_filtre.empty:
         st.info("Aucune série ne correspond à cette combinaison de filtres.")
