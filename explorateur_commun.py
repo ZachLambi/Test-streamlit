@@ -618,35 +618,74 @@ def _graphique_ligne_temporelle(df_graph: pd.DataFrame, series_selectionnees: li
     return fig
 
 
+def _selecteur_dimension(df: pd.DataFrame, colonne: str, libelle: str, source: str,
+                          noms: dict[str, str] | None = None) -> list:
+    """Multiselect pour UNE dimension (Flux/Origine/Destination/Code SH),
+    n'offrant que les valeurs RÉELLEMENT présentes dans l'extraction
+    (pas le référentiel complet) -- comme les filtres de la barre
+    latérale. Indépendant des autres dimensions (pas de filtrage en
+    cascade) -- la liste d'options reste stable peu importe ce qui est
+    choisi ailleurs, pour un comportement prévisible."""
+    codes = df[colonne].unique().tolist()
+    noms = noms or {}
+    codes_tries = sorted(codes, key=lambda c: noms.get(c, c).casefold())
+    return st.multiselect(
+        libelle, options=codes_tries, default=codes_tries,
+        format_func=lambda c: noms.get(c, c),
+        key=f"graph_{colonne}_{source}",
+    )
+
+
 def _afficher_graphiques(df: pd.DataFrame, noms_geo: dict[str, str], avec_variation: bool,
                           unite: str, source: str) -> None:
-    """Onglet Graphiques : sélection des séries à afficher (présélection =
-    Top 8 par valeur de la dernière année extraite), puis ligne temporelle."""
-    df_graph = df.copy()
+    """Onglet Graphiques : un menu déroulant par dimension qui varie dans
+    l'extraction (Flux/Origine/Destination/Code SH) pour isoler rapidement
+    un sous-ensemble (ex: toutes les exportations d'un pays) -- plus
+    simple qu'une liste plate de toutes les combinaisons à cocher une
+    par une."""
+    LIBELLES_DIMENSIONS = {"flux": "Flux", "origine": "Origine",
+                            "destination": "Destination", "hs6": "Code SH"}
+    dimensions_actives = [c for c in ["flux", "origine", "destination", "hs6"]
+                          if c in df.columns and df[c].nunique() > 1]
+
+    df_filtre = df
+    if dimensions_actives:
+        colonnes_widgets = st.columns(len(dimensions_actives))
+        for col_widget, dim in zip(colonnes_widgets, dimensions_actives):
+            with col_widget:
+                noms = noms_geo if dim in ("origine", "destination") else None
+                choix = _selecteur_dimension(df, dim, LIBELLES_DIMENSIONS[dim], source, noms)
+            df_filtre = df_filtre[df_filtre[dim].isin(choix)]
+
+    if df_filtre.empty:
+        st.info("Aucune série ne correspond à cette combinaison de filtres.")
+        return
+
+    df_graph = df_filtre.copy()
     df_graph["_serie"] = _construire_libelles_series(df_graph, noms_geo)
 
+    MAX_SERIES_GRAPHIQUE = 15
+    toutes_series = df_graph["_serie"].unique().tolist()
     derniere_annee = df_graph["annee"].max()
-    ordre_defaut = (
+    ordre = (
         df_graph[df_graph["annee"] == derniere_annee]
         .groupby("_serie")["valeur"].sum()
         .sort_values(ascending=False)
         .index.tolist()
     )
-    # Séries absentes de la dernière année (trou dans la série) -- ajoutées
-    # à la fin de l'ordre plutôt qu'oubliées du sélecteur.
-    for s in df_graph["_serie"].unique():
-        if s not in ordre_defaut:
-            ordre_defaut.append(s)
+    for s in toutes_series:  # séries absentes de la dernière année -- gardées, en fin d'ordre
+        if s not in ordre:
+            ordre.append(s)
 
-    series_selectionnees = st.multiselect(
-        "Séries à afficher", options=ordre_defaut, default=ordre_defaut[:8],
-        key=f"graph_series_{source}",
-        help="Présélection : les 8 plus grandes séries de la dernière année extraite.",
-    )
-
-    if not series_selectionnees:
-        st.info("Sélectionne au moins une série ci-dessus pour voir le graphique.")
-        return
+    if len(ordre) > MAX_SERIES_GRAPHIQUE:
+        series_affichees = ordre[:MAX_SERIES_GRAPHIQUE]
+        st.caption(
+            f"⚠️ {len(ordre)} séries correspondent à ces filtres — affichage limité aux "
+            f"{MAX_SERIES_GRAPHIQUE} plus grandes (dernière année). Affine les menus "
+            f"ci-dessus pour une vue complète."
+        )
+    else:
+        series_affichees = ordre
 
     if avec_variation:
         choix_mesure = st.radio(
@@ -666,7 +705,7 @@ def _afficher_graphiques(df: pd.DataFrame, noms_geo: dict[str, str], avec_variat
                  "près de zéro dès qu'une année beaucoup plus élevée survient.",
         )
         if echelle_log:
-            selection_df = df_graph[df_graph["_serie"].isin(series_selectionnees)]
+            selection_df = df_graph[df_graph["_serie"].isin(series_affichees)]
             if (selection_df["valeur"] <= 0).any():
                 st.caption(
                     "⚠️ Au moins une année à 0 $ (ou négative) dans la sélection -- "
@@ -678,7 +717,7 @@ def _afficher_graphiques(df: pd.DataFrame, noms_geo: dict[str, str], avec_variat
         st.caption("Trait plein = Valeur (axe gauche) · Pointillé = Variation annuelle % (axe droit) "
                    "— seules les graduations de l'axe Valeur sont affichées.")
 
-    fig = _graphique_ligne_temporelle(df_graph, series_selectionnees, mode, unite, echelle_log)
+    fig = _graphique_ligne_temporelle(df_graph, series_affichees, mode, unite, echelle_log)
     st.plotly_chart(fig, width='stretch')
 
 
