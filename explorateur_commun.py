@@ -57,6 +57,30 @@ def _trier_par_nom(entites: list[tuple[str, str]], noms_geo: dict[str, str]) -> 
     return sorted(entites, key=lambda ct: _libelle_partenaire(ct[0], ct[1], noms_geo).casefold())
 
 
+def _construire_libelles_series(df: pd.DataFrame, noms_geo: dict[str, str]) -> pd.Series:
+    """Étiquette lisible par série (une ligne par combinaison flux/origine/
+    destination/hs6), pour le sélecteur et la légende du graphique.
+    N'inclut Flux et Code HS6 que s'ils VARIENT réellement dans
+    l'extraction -- si un seul flux ou qu'aucun produit n'a été précisé,
+    le répéter dans chaque étiquette n'ajoute rien et alourdit la lecture."""
+    parties = []
+    if "origine" in df.columns and "destination" in df.columns:
+        noms_o = df["origine"].map(lambda c: noms_geo.get(c, c))
+        noms_d = df["destination"].map(lambda c: noms_geo.get(c, c))
+        parties.append(noms_o + " → " + noms_d)
+    if "flux" in df.columns and df["flux"].nunique() > 1:
+        parties.append(df["flux"].astype(str))
+    if "hs6" in df.columns and df["hs6"].nunique() > 1:
+        parties.append("SH " + df["hs6"].astype(str))
+
+    if not parties:
+        return pd.Series(["Total"] * len(df), index=df.index)
+    etiquette = parties[0]
+    for partie in parties[1:]:
+        etiquette = etiquette + " · " + partie
+    return etiquette
+
+
 TOTAL_PRODUITS = "Total (tous les produits)"
 _LIBELLES_NIVEAU_HS = {2: "SH2 (chapitre)", 4: "SH4 (position)", 6: "SH6 (sous-position — détail exact)"}
 
@@ -528,6 +552,91 @@ def afficher_onglet_symetrique(source: str) -> None:
     _afficher_resultats(source, cle_session)
 
 
+def _graphique_ligne_temporelle(df_graph: pd.DataFrame, series_selectionnees: list[str],
+                                 avec_variation: bool, unite: str):
+    """Ligne temporelle : trait plein = Valeur (axe gauche), pointillé =
+    Variation annuelle % (axe droit) si cochée -- MÊME couleur pour les
+    deux traits d'une série (seul le style change), pour pouvoir associer
+    visuellement une ligne pointillée à sa ligne pleine. Une seule entrée
+    de légende par série (celle de la Valeur) -- doubler la légende avec
+    la ligne pointillée n'ajoute rien, juste du bruit."""
+    import plotly.graph_objects as go
+    import plotly.express as px
+    from plotly.subplots import make_subplots
+
+    fig = make_subplots(specs=[[{"secondary_y": True}]]) if avec_variation else go.Figure()
+    palette = px.colors.qualitative.Plotly
+
+    for i, serie in enumerate(series_selectionnees):
+        couleur = palette[i % len(palette)]
+        sous = df_graph[df_graph["_serie"] == serie].sort_values("annee")
+
+        trace_valeur = go.Scatter(
+            x=sous["annee"], y=sous["valeur"], mode="lines+markers",
+            name=serie, legendgroup=serie,
+            line=dict(color=couleur, dash="solid", width=2),
+        )
+        if avec_variation:
+            fig.add_trace(trace_valeur, secondary_y=False)
+            fig.add_trace(
+                go.Scatter(
+                    x=sous["annee"], y=sous["variation_pct"], mode="lines+markers",
+                    name=serie, legendgroup=serie, showlegend=False,
+                    line=dict(color=couleur, dash="dot", width=1.5),
+                    marker=dict(size=5),
+                ),
+                secondary_y=True,
+            )
+        else:
+            fig.add_trace(trace_valeur)
+
+    fig.update_xaxes(title_text="Année", dtick=1)
+    if avec_variation:
+        fig.update_yaxes(title_text=f"Valeur ({unite})", secondary_y=False)
+        fig.update_yaxes(title_text="Variation annuelle (%)", secondary_y=True, ticksuffix="%")
+    else:
+        fig.update_yaxes(title_text=f"Valeur ({unite})")
+    fig.update_layout(hovermode="x unified", legend_title_text="Série", margin=dict(t=20, b=0))
+    return fig
+
+
+def _afficher_graphiques(df: pd.DataFrame, noms_geo: dict[str, str], avec_variation: bool,
+                          unite: str, source: str) -> None:
+    """Onglet Graphiques : sélection des séries à afficher (présélection =
+    Top 8 par valeur de la dernière année extraite), puis ligne temporelle."""
+    df_graph = df.copy()
+    df_graph["_serie"] = _construire_libelles_series(df_graph, noms_geo)
+
+    derniere_annee = df_graph["annee"].max()
+    ordre_defaut = (
+        df_graph[df_graph["annee"] == derniere_annee]
+        .groupby("_serie")["valeur"].sum()
+        .sort_values(ascending=False)
+        .index.tolist()
+    )
+    # Séries absentes de la dernière année (trou dans la série) -- ajoutées
+    # à la fin de l'ordre plutôt qu'oubliées du sélecteur.
+    for s in df_graph["_serie"].unique():
+        if s not in ordre_defaut:
+            ordre_defaut.append(s)
+
+    series_selectionnees = st.multiselect(
+        "Séries à afficher", options=ordre_defaut, default=ordre_defaut[:8],
+        key=f"graph_series_{source}",
+        help="Présélection : les 8 plus grandes séries de la dernière année extraite.",
+    )
+
+    if not series_selectionnees:
+        st.info("Sélectionne au moins une série ci-dessus pour voir le graphique.")
+        return
+
+    if avec_variation:
+        st.caption("Trait plein = Valeur (axe gauche) · Pointillé = Variation annuelle % (axe droit)")
+
+    fig = _graphique_ligne_temporelle(df_graph, series_selectionnees, avec_variation, unite)
+    st.plotly_chart(fig, width='stretch')
+
+
 def _afficher_resultats(source: str, cle_session: str) -> None:
     """Affiche les résultats dans le corps principal (pleine largeur —
     plus de colonne partagée avec les filtres, désormais dans la sidebar)."""
@@ -572,14 +681,21 @@ def _afficher_resultats(source: str, cle_session: str) -> None:
 
     n_groupes = df_principal["Mesure"].eq("Valeur").sum() if "Mesure" in df_principal.columns else len(df_principal)
     st.subheader(f"Résultats — {n_groupes:,} série(s) ({unite_affichee})")
-    st.dataframe(formater_pour_ecran(df_principal), width='stretch', height=420)
 
-    if avec_part_marche:
-        st.caption("Part de marché (%) — tableau séparé, une colonne par année")
-        st.dataframe(df_part_marche, width='stretch', height=200)
-    if avec_rang:
-        st.caption("Rang — tableau séparé, une colonne par année")
-        st.dataframe(df_rang, width='stretch', height=200)
+    onglet_tableau, onglet_graphiques = st.tabs(["📄 Tableau", "📈 Graphiques"])
+
+    with onglet_tableau:
+        st.dataframe(formater_pour_ecran(df_principal), width='stretch', height=420)
+
+        if avec_part_marche:
+            st.caption("Part de marché (%) — tableau séparé, une colonne par année")
+            st.dataframe(df_part_marche, width='stretch', height=200)
+        if avec_rang:
+            st.caption("Rang — tableau séparé, une colonne par année")
+            st.dataframe(df_rang, width='stretch', height=200)
+
+    with onglet_graphiques:
+        _afficher_graphiques(df, noms_geo, avec_variation, unite_affichee, source)
 
     tables_excel = {"Extraction": df_principal}
     if avec_part_marche:
