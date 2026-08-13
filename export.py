@@ -23,9 +23,9 @@ NOMS_COLONNES_AFFICHAGE = {
     "annee": "Année", "source": "Source", "flux": "Flux",
     "origine": "Origine", "type_ori": "Type origine",
     "destination": "Destination", "type_dest": "Type destination",
-    "hs6": "Code HS6", "valeur": "Valeur",
+    "hs6": "Code SH", "valeur": "Valeur",
     "variation_pct": "Variation ann. (%)",
-    "cagr_5ans_pct": "TCAC (%)", "n_annees_reel": "Années (TCAC)",
+    "n_annees_reel": "Années (TCAC)",
     "part_marche_pct": "Part de marché (%)", "rang": "Rang",
 }
 
@@ -151,7 +151,13 @@ def mettre_en_forme_principal(
             lignes.append(ligne_variation)
 
     resultat = pd.DataFrame(lignes)
-    return resultat.rename(columns=NOMS_COLONNES_AFFICHAGE)
+    noms_colonnes = dict(NOMS_COLONNES_AFFICHAGE)
+    if colonne_cagr:
+        # Renommage dynamique -- le dictionnaire statique ne mappait que
+        # "cagr_5ans_pct" exactement, donc toute autre fenêtre (ex.
+        # cagr_15ans_pct) gardait son nom de colonne brut comme en-tête.
+        noms_colonnes[colonne_cagr] = "TCAC"
+    return resultat.rename(columns=noms_colonnes)
 
 
 def mettre_en_forme_metrique(df: pd.DataFrame, colonne: str, noms_geo: dict[str, str]) -> pd.DataFrame:
@@ -218,8 +224,10 @@ def exporter_excel(tables: dict[str, pd.DataFrame], note_unite: str) -> bytes:
     FOND_ENTETE = PatternFill(start_color="E8EAED", end_color="E8EAED", fill_type="solid")
     FOND_BANDE_GROUPE = PatternFill(start_color="F2F5FA", end_color="F2F5FA", fill_type="solid")
     BORDURE_GROUPE = Side(style="thin", color="B7B7B7")
-    COLONNES_TEXTE = {"Flux", "Origine", "Type origine", "Destination", "Type destination",
-                       "Code HS6", "Mesure", "Source"}
+    # Flux/Origine/Destination/Code SH sont centrées comme les colonnes
+    # numériques (via le else ci-dessous) -- seules celles listées ici
+    # restent alignées à gauche.
+    COLONNES_TEXTE_GAUCHE = {"Type origine", "Type destination", "Mesure", "Source"}
 
     buffer = BytesIO()
     nom_table_extraction = None
@@ -255,28 +263,46 @@ def exporter_excel(tables: dict[str, pd.DataFrame], note_unite: str) -> bytes:
                 largeur = max(len(str(nom_col)), int(largeur_contenu) if pd.notna(largeur_contenu) else 10) + 2
                 ws.column_dimensions[lettre].width = min(largeur, 40)
 
-            # ── Alignement des cellules de données : chiffres centrés,
-            # texte (identité) aligné à gauche mais centré verticalement ──
+            # ── Alignement des cellules de données : chiffres centrés ;
+            # Flux/Origine/Destination/Code SH centrées horizontal+vertical
+            # (sur demande explicite) ; les autres colonnes texte (Type
+            # origine/destination, Mesure, Source) restent alignées à
+            # gauche mais centrées verticalement. ──
             for row_idx in range(premiere_ligne_donnees, derniere_ligne_donnees + 1):
                 for col_idx, nom_col in enumerate(df_table.columns, start=1):
                     cellule = ws.cell(row_idx, col_idx)
-                    if nom_col in COLONNES_TEXTE:
+                    if nom_col in COLONNES_TEXTE_GAUCHE:
                         cellule.alignment = Alignment(horizontal="left", vertical="center")
                     else:
                         cellule.alignment = Alignment(horizontal="center", vertical="center")
 
             # ── Formats numériques ──
             colonnes_annees = _colonnes_annees(df_table)
+            idx_colonne_tcac = df_table.columns.get_loc("TCAC") + 1 if "TCAC" in df_table.columns else None
             if a_mesure and colonnes_annees:
-                # '#,##0' seulement sur la ligne "Valeur" (pas "Variation
-                # annuelle (%)", qui partage les mêmes colonnes mais reste
-                # un pourcentage sans format spécial imposé).
+                # '#,##0' sur la ligne "Valeur". Sur la ligne "Variation
+                # annuelle (%)" (mêmes colonnes) et sur "TCAC" -- valeur
+                # RÉÉCRITE comme vraie fraction (14 -> 0,14) puis format
+                # pourcentage natif Excel appliqué ("0,00%" affiche "14 %")
+                # -- pas un habillage cosmétique, la cellule contient
+                # vraiment 0,14, utilisable telle quelle dans une formule.
                 idx_colonnes_annees = [df_table.columns.get_loc(c) + 1 for c in colonnes_annees]
                 for i, valeur_mesure in enumerate(df_table["Mesure"]):
+                    ligne_excel = premiere_ligne_donnees + i
                     if valeur_mesure == "Valeur":
-                        ligne_excel = premiere_ligne_donnees + i
                         for col_idx in idx_colonnes_annees:
                             ws.cell(ligne_excel, col_idx).number_format = "#,##0"
+                        if idx_colonne_tcac:
+                            cellule = ws.cell(ligne_excel, idx_colonne_tcac)
+                            if isinstance(cellule.value, (int, float)):
+                                cellule.value = cellule.value / 100
+                                cellule.number_format = "0.00%"
+                    elif valeur_mesure == "Variation annuelle (%)":
+                        for col_idx in idx_colonnes_annees:
+                            cellule = ws.cell(ligne_excel, col_idx)
+                            if isinstance(cellule.value, (int, float)):
+                                cellule.value = cellule.value / 100
+                                cellule.number_format = "0.00%"
             elif not a_mesure and colonnes_annees:
                 # Feuilles métrique simples (Part de marché/Rang) -- pas de
                 # colonne "Mesure" pour distinguer, le format dépend du nom
@@ -295,7 +321,16 @@ def exporter_excel(tables: dict[str, pd.DataFrame], note_unite: str) -> bytes:
             # = 1 groupe) utilisent la bande NATIVE du Tableau Excel à la
             # place (showRowStripes=True plus bas). ──
             if a_mesure:
-                cles_identite = [c for c in ["Flux", "Origine", "Destination", "Code HS6"]
+                # Bordure fine posée EXPLICITEMENT sur chaque cellule de
+                # données, colorée ou non -- avant, seule la ligne de tête
+                # de groupe recevait une bordure (top uniquement), et les
+                # cellules à fond bleu (FOND_BANDE_GROUPE) n'en recevaient
+                # jamais : ce qu'on voyait dessus dépendait du style du
+                # Tableau Excel natif, qui ne se dessine pas sur les
+                # cellules à remplissage direct. Résultat : seules les
+                # cellules restées blanches semblaient avoir des bordures.
+                BORDURE_CELLULE = Side(style="thin", color="D9D9D9")
+                cles_identite = [c for c in ["Flux", "Origine", "Destination", "Code SH"]
                                   if c in df_table.columns]
                 cle_precedente = None
                 bande_active = False
@@ -305,15 +340,30 @@ def exporter_excel(tables: dict[str, pd.DataFrame], note_unite: str) -> bytes:
                     nouveau_groupe = cle_courante != cle_precedente
                     if nouveau_groupe:
                         bande_active = not bande_active
-                        for col_idx in range(1, nb_colonnes + 1):
-                            cellule = ws.cell(ligne_excel, col_idx)
-                            b = cellule.border
-                            cellule.border = Border(top=BORDURE_GROUPE, left=b.left,
-                                                     right=b.right, bottom=b.bottom)
-                    if bande_active:
-                        for col_idx in range(1, nb_colonnes + 1):
-                            ws.cell(ligne_excel, col_idx).fill = FOND_BANDE_GROUPE
+                    for col_idx in range(1, nb_colonnes + 1):
+                        cellule = ws.cell(ligne_excel, col_idx)
+                        cellule.border = Border(
+                            top=BORDURE_GROUPE if nouveau_groupe else BORDURE_CELLULE,
+                            bottom=BORDURE_CELLULE, left=BORDURE_CELLULE, right=BORDURE_CELLULE,
+                        )
+                        if bande_active:
+                            cellule.fill = FOND_BANDE_GROUPE
                     cle_precedente = cle_courante
+
+            # ── Bordures verticales noires entre les colonnes d'identité
+            # A à E (Flux/Origine/Destination/Code SH/Mesure), feuille
+            # Extraction seulement -- séparateurs plus marqués que la
+            # bordure grise des cellules de données, pour bien distinguer
+            # visuellement chaque colonne d'identité l'une de l'autre. ──
+            if nom_feuille == "Extraction":
+                BORDURE_NOIRE = Side(style="thin", color="000000")
+                derniere_colonne_verticale = min(5, nb_colonnes)
+                for row_idx in range(ligne_entete, derniere_ligne_donnees + 1):
+                    for col_idx in range(1, derniere_colonne_verticale + 1):
+                        cellule = ws.cell(row_idx, col_idx)
+                        b = cellule.border
+                        cellule.border = Border(top=b.top, bottom=b.bottom,
+                                                 left=b.left, right=BORDURE_NOIRE)
 
             # ── Tableau Excel natif (filtre/tri, plage nommée) ──
             plage = f"A{ligne_entete}:{get_column_letter(nb_colonnes)}{derniere_ligne_donnees}"
@@ -361,7 +411,7 @@ def _ajouter_feuille_sommaires(writer, df_extraction: pd.DataFrame, nom_table: s
 
     Deux blocs :
       1. Recherche interactive -- des cellules à menu déroulant (Flux +
-         Origine/Destination, ou Flux + Code HS6) et le résultat (toutes
+         Origine/Destination, ou Flux + Code SH) et le résultat (toutes
          les années, en ligne) apparaît juste à côté, recalculé en direct
          si on change la sélection. Pas de sélecteur d'année séparé --
          les années sont en colonnes dans Extraction, un sélecteur
@@ -403,7 +453,7 @@ def _ajouter_feuille_sommaires(writer, df_extraction: pd.DataFrame, nom_table: s
     plage_flux = _ecrire_liste(0, "Flux (liste)", df_valeur["Flux"]) if "Flux" in df_valeur.columns else None
     plage_origine = _ecrire_liste(1, "Origine (liste)", df_valeur["Origine"]) if "Origine" in df_valeur.columns else None
     plage_destination = _ecrire_liste(2, "Destination (liste)", df_valeur["Destination"]) if "Destination" in df_valeur.columns else None
-    plage_hs6 = _ecrire_liste(3, "Code HS6 (liste)", df_valeur["Code HS6"]) if "Code HS6" in df_valeur.columns else None
+    plage_hs6 = _ecrire_liste(3, "Code SH (liste)", df_valeur["Code SH"]) if "Code SH" in df_valeur.columns else None
 
     def _validation(plage: str) -> DataValidation:
         dv = DataValidation(type="list", formula1=f"={plage}", allow_blank=True)
@@ -414,41 +464,59 @@ def _ajouter_feuille_sommaires(writer, df_extraction: pd.DataFrame, nom_table: s
     ws.cell(ligne, 1, "🔍 Recherche interactive").font = Font(bold=True, size=13)
     ligne += 2
 
-    # ── Panneau 1 : Flux + Origine + Destination -> total tous produits ──
-    if "Flux" in df_valeur.columns and "Origine" in df_valeur.columns and "Destination" in df_valeur.columns:
+    # ── Panneau 1 : Origine + Destination -> total tous produits. Flux
+    # PAS utilisé comme critère par défaut -- le sens est déjà implicite
+    # dans Origine/Destination (ex: DE a QC en origine, TI a QC en
+    # destination). EXCEPTION : si DE ET TE coexistent dans l'extraction,
+    # ils partagent la même paire origine/destination (les deux ont QC en
+    # origine) -- Origine/Destination seul ne les distingue plus, Flux est
+    # remis comme critère (et comme colonne) pour éviter de les additionner
+    # ensemble par erreur. ──
+    flux_presents = set(df_valeur["Flux"].dropna().unique()) if "Flux" in df_valeur.columns else set()
+    inclure_flux_panneau1 = {"DE", "TE"}.issubset(flux_presents)
+
+    if "Origine" in df_valeur.columns and "Destination" in df_valeur.columns:
+        colonnes_panneau1 = (["Flux", "Origine", "Destination"] if inclure_flux_panneau1
+                              else ["Origine", "Destination"])
+        plages_panneau1 = ([plage_flux, plage_origine, plage_destination] if inclure_flux_panneau1
+                            else [plage_origine, plage_destination])
+
         ws.cell(ligne, 1, "Total tous produits, pour :").font = Font(bold=True)
         ligne += 1
-        for j, libelle in enumerate(["Flux", "Origine", "Destination"], start=1):
+        for j, libelle in enumerate(colonnes_panneau1, start=1):
             c = ws.cell(ligne, j, libelle)
             c.font, c.fill = Font(bold=True), FOND_ENTETE
             c.alignment = Alignment(horizontal="center", vertical="center")
-        for j, annee in enumerate(colonnes_annees, start=4):
+        col_debut_annees_1 = len(colonnes_panneau1) + 1
+        for j, annee in enumerate(colonnes_annees, start=col_debut_annees_1):
             c = ws.cell(ligne, j, annee)
             c.font, c.fill = Font(bold=True), FOND_ENTETE
             c.alignment = Alignment(horizontal="center", vertical="center")
         ligne_saisie_1 = ligne + 1
-        for col_idx, plage in zip((1, 2, 3), (plage_flux, plage_origine, plage_destination)):
+        for col_idx, plage in enumerate(plages_panneau1, start=1):
             cellule = ws.cell(ligne_saisie_1, col_idx)
             cellule.fill = FOND_SAISIE
             cellule.alignment = Alignment(horizontal="center", vertical="center")
             if plage:
                 _validation(plage).add(cellule)
-        criteres_1 = (f',{nom_table}[Flux],$A${ligne_saisie_1}'
-                      f',{nom_table}[Origine],$B${ligne_saisie_1}'
-                      f',{nom_table}[Destination],$C${ligne_saisie_1}')
-        for j, annee in enumerate(colonnes_annees, start=4):
+        criteres_1 = "".join(
+            f',{nom_table}[{libelle}],${get_column_letter(k + 1)}${ligne_saisie_1}'
+            for k, libelle in enumerate(colonnes_panneau1)
+        )
+        for j, annee in enumerate(colonnes_annees, start=col_debut_annees_1):
             formule = f'=SUMIFS({nom_table}[{annee}]{criteres_1},{nom_table}[Mesure],"Valeur")'
             cellule = ws.cell(ligne_saisie_1, j, formule)
             cellule.number_format = "#,##0"
             cellule.alignment = Alignment(horizontal="center", vertical="center")
-        ws.cell(ligne_saisie_1, 1).comment = None
         ligne = ligne_saisie_1 + 2
+    else:
+        ligne += 1
 
-    # ── Panneau 2 : Flux + Code HS6 -> total tous pays ──
-    if "Flux" in df_valeur.columns and "Code HS6" in df_valeur.columns:
+    # ── Panneau 2 : Flux + Code SH -> total tous pays ──
+    if "Flux" in df_valeur.columns and "Code SH" in df_valeur.columns:
         ws.cell(ligne, 1, "Total tous pays, pour :").font = Font(bold=True)
         ligne += 1
-        for j, libelle in enumerate(["Flux", "Code HS6"], start=1):
+        for j, libelle in enumerate(["Flux", "Code SH"], start=1):
             c = ws.cell(ligne, j, libelle)
             c.font, c.fill = Font(bold=True), FOND_ENTETE
             c.alignment = Alignment(horizontal="center", vertical="center")
@@ -464,7 +532,7 @@ def _ajouter_feuille_sommaires(writer, df_extraction: pd.DataFrame, nom_table: s
             if plage:
                 _validation(plage).add(cellule)
         criteres_2 = (f',{nom_table}[Flux],$A${ligne_saisie_2}'
-                      f',{nom_table}[Code HS6],$B${ligne_saisie_2}')
+                      f',{nom_table}[Code SH],$B${ligne_saisie_2}')
         for j, annee in enumerate(colonnes_annees, start=3):
             formule = f'=SUMIFS({nom_table}[{annee}]{criteres_2},{nom_table}[Mesure],"Valeur")'
             cellule = ws.cell(ligne_saisie_2, j, formule)
@@ -522,7 +590,7 @@ def _ajouter_feuille_sommaires(writer, df_extraction: pd.DataFrame, nom_table: s
     ligne += 2
     ligne = _ecrire_tableau_sommaire(
         "Total tous pays, par flux × produit (toutes les combinaisons présentes)",
-        ["Flux", "Code HS6"], ligne,
+        ["Flux", "Code SH"], ligne,
     )
 
     for k in range(1, max(len(colonnes_annees) + 4, 5)):
