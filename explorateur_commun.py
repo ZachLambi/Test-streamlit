@@ -553,13 +553,19 @@ def afficher_onglet_symetrique(source: str) -> None:
 
 
 def _graphique_ligne_temporelle(df_graph: pd.DataFrame, series_selectionnees: list[str],
-                                 avec_variation: bool, unite: str):
+                                 avec_variation: bool, unite: str, echelle_log: bool = False):
     """Ligne temporelle : trait plein = Valeur (axe gauche), pointillé =
     Variation annuelle % (axe droit) si cochée -- MÊME couleur pour les
     deux traits d'une série (seul le style change), pour pouvoir associer
     visuellement une ligne pointillée à sa ligne pleine. Une seule entrée
     de légende par série (celle de la Valeur) -- doubler la légende avec
-    la ligne pointillée n'ajoute rien, juste du bruit."""
+    la ligne pointillée n'ajoute rien, juste du bruit.
+
+    hovertemplate explicite sur les deux traces -- SANS ça, le survol de
+    la souris affiche la valeur flottante brute telle que stockée (ex.
+    76.42567891...) au lieu d'un nombre arrondi lisible. Log seulement sur
+    l'axe Valeur (secondary_y=False) -- la Variation peut être négative,
+    un axe log ne peut pas l'afficher (et n'a pas de sens pour un %)."""
     import plotly.graph_objects as go
     import plotly.express as px
     from plotly.subplots import make_subplots
@@ -575,6 +581,7 @@ def _graphique_ligne_temporelle(df_graph: pd.DataFrame, series_selectionnees: li
             x=sous["annee"], y=sous["valeur"], mode="lines+markers",
             name=serie, legendgroup=serie,
             line=dict(color=couleur, dash="solid", width=2),
+            hovertemplate=f"{serie}<br>Valeur : %{{y:,.0f}} {unite}<extra></extra>",
         )
         if avec_variation:
             fig.add_trace(trace_valeur, secondary_y=False)
@@ -584,6 +591,7 @@ def _graphique_ligne_temporelle(df_graph: pd.DataFrame, series_selectionnees: li
                     name=serie, legendgroup=serie, showlegend=False,
                     line=dict(color=couleur, dash="dot", width=1.5),
                     marker=dict(size=5),
+                    hovertemplate=f"{serie} (Variation) : %{{y:.2f}} %<extra></extra>",
                 ),
                 secondary_y=True,
             )
@@ -592,10 +600,11 @@ def _graphique_ligne_temporelle(df_graph: pd.DataFrame, series_selectionnees: li
 
     fig.update_xaxes(title_text="Année", dtick=1)
     if avec_variation:
-        fig.update_yaxes(title_text=f"Valeur ({unite})", secondary_y=False)
+        fig.update_yaxes(title_text=f"Valeur ({unite})", secondary_y=False,
+                          type="log" if echelle_log else "linear")
         fig.update_yaxes(title_text="Variation annuelle (%)", secondary_y=True, ticksuffix="%")
     else:
-        fig.update_yaxes(title_text=f"Valeur ({unite})")
+        fig.update_yaxes(title_text=f"Valeur ({unite})", type="log" if echelle_log else "linear")
     fig.update_layout(hovermode="x unified", legend_title_text="Série", margin=dict(t=20, b=0))
     return fig
 
@@ -630,10 +639,25 @@ def _afficher_graphiques(df: pd.DataFrame, noms_geo: dict[str, str], avec_variat
         st.info("Sélectionne au moins une série ci-dessus pour voir le graphique.")
         return
 
+    echelle_log = st.checkbox(
+        "Échelle logarithmique (axe Valeur)", key=f"graph_log_{source}",
+        help="Utile quand une même série varie sur plusieurs ordres de grandeur "
+             "(ex. 100 000 $ à 37 M$) -- en linéaire, les petites années s'aplatissent "
+             "près de zéro dès qu'une année beaucoup plus élevée survient.",
+    )
+    if echelle_log:
+        selection_df = df_graph[df_graph["_serie"].isin(series_selectionnees)]
+        if (selection_df["valeur"] <= 0).any():
+            st.caption(
+                "⚠️ Au moins une année à 0 $ (ou négative) dans la sélection -- "
+                "ce point ne peut pas s'afficher en échelle log (le log de 0 n'existe "
+                "pas) et sera simplement absent du graphique."
+            )
+
     if avec_variation:
         st.caption("Trait plein = Valeur (axe gauche) · Pointillé = Variation annuelle % (axe droit)")
 
-    fig = _graphique_ligne_temporelle(df_graph, series_selectionnees, avec_variation, unite)
+    fig = _graphique_ligne_temporelle(df_graph, series_selectionnees, avec_variation, unite, echelle_log)
     st.plotly_chart(fig, width='stretch')
 
 
